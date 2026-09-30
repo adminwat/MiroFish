@@ -47,6 +47,13 @@ def create_app(config_class=Config):
     SimulationRunner.register_cleanup()
     if should_log_startup:
         logger.info("已注册模拟进程清理函数")
+    # Simulation subprocesses from an earlier server process outlive it as
+    # orphaned process groups (seen 2026-09-30: three of them, 3.2 GB). Reap
+    # them in the same process that registers cleanup (skips the debug reloader parent).
+    if not (os.environ.get('FLASK_DEBUG') == '1' and os.environ.get('WERKZEUG_RUN_MAIN') != 'true'):
+        reaped = SimulationRunner.reap_orphans_on_startup()
+        if reaped:
+            logger.warning(f"startup reap: terminated orphan simulations {reaped}")
     
     # 请求日志中间件
     @app.before_request
@@ -68,7 +75,16 @@ def create_app(config_class=Config):
     app.register_blueprint(simulation_bp, url_prefix='/api/simulation')
     app.register_blueprint(report_bp, url_prefix='/api/report')
     
-    # 健康检查
+    # 健康检查与根路由
+    @app.route('/')
+    def root():
+        return {
+            'status': 'ok',
+            'service': 'MiroFish Backend API',
+            'frontend': 'http://localhost:3000',
+            'message': 'Backend API is running properly. Please visit http://localhost:3000 to use the web application.'
+        }
+
     @app.route('/health')
     def health():
         return {'status': 'ok', 'service': 'MiroFish Backend'}
