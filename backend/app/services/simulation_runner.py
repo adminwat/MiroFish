@@ -531,6 +531,14 @@ class SimulationRunner:
             # 设置子进程环境变量，确保 Windows 上使用 UTF-8 编码
             # 这可以修复第三方库（如 OASIS）读取文件时未指定编码的问题
             env = os.environ.copy()
+            if Config.LLM_API_KEY:
+                env['LLM_API_KEY'] = Config.LLM_API_KEY
+            if Config.LLM_BASE_URL:
+                env['LLM_BASE_URL'] = Config.LLM_BASE_URL
+            if Config.LLM_MODEL_NAME:
+                env['LLM_MODEL_NAME'] = Config.LLM_MODEL_NAME
+            if Config.ZEP_API_KEY:
+                env['ZEP_API_KEY'] = Config.ZEP_API_KEY
             env['PYTHONUTF8'] = '1'  # Python 3.7+ 支持，让所有 open() 默认使用 UTF-8
             env['PYTHONIOENCODING'] = 'utf-8'  # 确保 stdout/stderr 使用 UTF-8
             
@@ -1011,6 +1019,15 @@ class SimulationRunner:
                         process.wait(timeout=5)
                     except Exception:
                         process.kill()
+            elif process is None:
+                # Flask restarted since the simulation was launched: the Popen
+                # handle lives only in memory, but the child was started with
+                # start_new_session=True and is still running as its own process
+                # group. Fall back to the pid persisted in run_state.json, or the
+                # "stopped" log line below is a lie and the orphan keeps its
+                # 0.8-1.4 GB forever (three of them tipped a 16 GB host into a
+                # Jetsam freeze on 2026-09-30).
+                cls._kill_orphan_pgid(state.process_pid, simulation_id)
 
         # Let the monitor consume the final action-log tail and own the single
         # updater drain. It will publish STOPPED (rather than COMPLETED) because
@@ -1550,6 +1567,90 @@ class SimulationRunner:
         else:
             logger.info("模拟进程与图谱写入清理完成")
     
+    @classmethod
+    def _kill_orphan_pgid(cls, pid: Optional[int], simulation_id: str, timeout: int = 10) -> bool:
+        """Terminate a simulation process group we no longer hold a Popen for.
+
+        Returns True if a live group was found and signalled. Verifies the pid
+        still belongs to one of our run_*_simulation.py scripts before sending
+        anything, so a recycled pid can never take out an unrelated process.
+        """
+        if not pid or IS_WINDOWS:
+            return False
+
+        def ps_line() -> str:
+            # "<stat> <command>" or "" when the pid is gone. A zombie shows a Z
+            # state: it holds no memory and cannot be signalled, so treat it as gone.
+            try:
+                out = subprocess.run(
+                    ['ps', '-o', 'stat=,command=', '-p', str(pid)],
+                    capture_output=True, text=True, timeout=5,
+                ).stdout.strip()
+            except Exception:
+                return ''
+            return '' if out.startswith('Z') else out
+
+        out = ps_line()
+        if 'run_' not in out or '_simulation.py' not in out:
+            return False
+        try:
+            pgid = os.getpgid(pid)
+        except ProcessLookupError:
+            return False
+        logger.warning(
+            f"终止孤儿模拟进程组 (no Popen handle): simulation={simulation_id}, pid={pid}, pgid={pgid}"
+        )
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            return False
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not ps_line():
+                return True
+            time.sleep(0.5)
+        logger.warning(f"孤儿进程组未响应 SIGTERM，强制终止: {simulation_id}, pgid={pgid}")
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        return True
+
+    @classmethod
+    def reap_orphans_on_startup(cls) -> List[str]:
+        """Kill simulation processes left over from a previous server process.
+
+        Any run_state.json marked running/starting/paused/stopping at startup
+        cannot belong to this process (we have spawned nothing yet). Its
+        process group is terminated and the state is marked STOPPED so the UI
+        stops showing a phantom "running" simulation.
+        """
+        reaped: List[str] = []
+        if not os.path.isdir(cls.RUN_STATE_DIR):
+            return reaped
+        live = {
+            RunnerStatus.STARTING, RunnerStatus.RUNNING,
+            RunnerStatus.PAUSED, RunnerStatus.STOPPING,
+        }
+        for sim_id in sorted(os.listdir(cls.RUN_STATE_DIR)):
+            state = cls._load_run_state(sim_id)
+            if not state or state.runner_status not in live:
+                continue
+            killed = cls._kill_orphan_pgid(state.process_pid, sim_id)
+            state.runner_status = RunnerStatus.STOPPED
+            state.twitter_running = False
+            state.reddit_running = False
+            state.completed_at = datetime.now().isoformat()
+            state.error = "server restarted while simulation was running" if killed else state.error
+            cls._save_run_state(state)
+            try:
+                cls._sync_simulation_status(sim_id, RunnerStatus.STOPPED)
+            except Exception as e:
+                logger.warning(f"startup reap: status sync failed for {sim_id}: {e}")
+            logger.warning(f"startup reap: {sim_id} pid={state.process_pid} killed={killed}")
+            reaped.append(sim_id)
+        return reaped
+
     @classmethod
     def register_cleanup(cls):
         """

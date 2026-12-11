@@ -14,6 +14,44 @@ else:
     load_dotenv(override=True)
 
 
+def _resolve_llm_api_key() -> str:
+    """Resolve LLM API key from environment or fallback to macOS Keychain / DashScope.
+
+    Precedence:
+    1. LLM_API_KEY env var
+    2. DASHSCOPE_API_KEY env var
+    3. OPENAI_API_KEY env var
+    4. macOS Keychain lookup for 'dashscope-api-key', 'gmb/dashscope-api-key',
+       'OPENAI_API_KEY', or 'gmb/openai-api-key'
+    """
+    key = os.environ.get('LLM_API_KEY') or os.environ.get('DASHSCOPE_API_KEY') or os.environ.get('OPENAI_API_KEY')
+    if key:
+        return key
+
+    import subprocess
+    candidates = (
+        'dashscope-api-key',
+        'gmb/dashscope-api-key',
+        'OPENAI_API_KEY',
+        'gmb/openai-api-key',
+    )
+    for name in candidates:
+        try:
+            res = subprocess.run(
+                ['security', 'find-generic-password', '-s', name, '-w'],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                resolved = res.stdout.strip()
+                os.environ['LLM_API_KEY'] = resolved
+                return resolved
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+            continue
+    return ''
+
+
 class Config:
     """Flask配置类"""
     
@@ -25,7 +63,7 @@ class Config:
     JSON_AS_ASCII = False
     
     # LLM配置（统一使用OpenAI格式）
-    LLM_API_KEY = os.environ.get('LLM_API_KEY')
+    LLM_API_KEY = _resolve_llm_api_key()
     LLM_BASE_URL = os.environ.get('LLM_BASE_URL', 'https://api.openai.com/v1')
     LLM_MODEL_NAME = os.environ.get('LLM_MODEL_NAME', 'gpt-4o-mini')
     
