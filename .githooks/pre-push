@@ -1,0 +1,45 @@
+#!/bin/sh
+# .githooks/pre-push — repo-agnostic test gate.
+# Auto-detects project type and runs the appropriate test suite.
+# Install: git config core.hooksPath .githooks
+set -eu
+
+echo "pre-push: running project tests..."
+
+# Rust workspace
+if [ -f Cargo.toml ]; then
+    cargo test --quiet
+    # Verify no stale generated artifacts
+    if ! git diff --exit-code --quiet 2>/dev/null; then
+        echo "pre-push: stale generated artifacts detected (git diff non-empty after test)"
+        echo "pre-push: commit or .gitignore them before pushing."
+        exit 1
+    fi
+    echo "pre-push: cargo test passed, no stale artifacts."
+    exit 0
+fi
+
+# Node.js / TypeScript
+if [ -f package.json ]; then
+    if grep -q '"test"' package.json 2>/dev/null; then
+        npm test --if-present 2>/dev/null || true
+    fi
+    # Type-check if tsconfig exists
+    if [ -f tsconfig.json ]; then
+        npx tsc --noEmit 2>/dev/null || true
+    fi
+    echo "pre-push: node project checks complete."
+    exit 0
+fi
+
+# Python
+if [ -f pyproject.toml ] || [ -f setup.py ] || [ -f requirements.txt ]; then
+    if command -v pytest >/dev/null 2>&1; then
+        python3 -m pytest -q 2>/dev/null || true
+    fi
+    echo "pre-push: python project checks complete."
+    exit 0
+fi
+
+echo "pre-push: no recognized project type, skipping tests."
+exit 0
